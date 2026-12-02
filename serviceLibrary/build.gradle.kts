@@ -70,8 +70,63 @@ android {
     }
 }
 
+// Rebuild the Paho client with the receiver shutdown patch and embed one JAR in the AAR.
+val pahoClient = "org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5"
+val pahoSources = configurations.detachedConfiguration(dependencies.create("$pahoClient:sources"))
+    .apply { isTransitive = false }
+val pahoBinary = configurations.detachedConfiguration(dependencies.create(pahoClient))
+    .apply { isTransitive = false }
+val receiverShutdownPatch = layout.projectDirectory.file("paho-java/receiver-shutdown.patch")
+
+val preparePahoSources = tasks.register<Sync>("preparePahoSources") {
+    from(pahoSources.elements.map { zipTree(it.single().asFile) }) { include("org/**/*.java") }
+    into(layout.buildDirectory.dir("paho-java/sources"))
+    inputs.file(receiverShutdownPatch).withPathSensitivity(PathSensitivity.RELATIVE)
+
+    doLast {
+        providers.exec {
+            workingDir(destinationDir)
+            // Apply to the extracted sources without traversing into the Android Git checkout.
+            environment("GIT_CEILING_DIRECTORIES", destinationDir.parent)
+            commandLine("git", "apply", "--whitespace=nowarn", receiverShutdownPatch.asFile.absolutePath)
+        }.result.get().assertNormalExitValue()
+    }
+}
+
+val compilePatchedPaho = tasks.register<JavaCompile>("compilePatchedPaho") {
+    source(preparePahoSources)
+    classpath = files()
+    destinationDirectory.set(layout.buildDirectory.dir("paho-java/classes"))
+    options.encoding = "UTF-8"
+    options.release.set(8)
+}
+
+val patchedPahoJar = tasks.register<Jar>("patchedPahoJar") {
+    val pahoNoticePath = "org/eclipse/paho/client/mqttv3/paho-mqtt-v3-notice.html"
+    inputs.property("pahoNoticePath", pahoNoticePath)
+    archiveFileName.set("org.eclipse.paho.client.mqttv3-1.2.5-patched.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("paho-java"))
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+    from(compilePatchedPaho.flatMap { it.destinationDirectory })
+    from(pahoBinary.elements.map { zipTree(it.single().asFile) }) {
+        // Keep the upstream resources and notices. Recompiling invalidates the original signature.
+        exclude(
+            "**/*.class", "META-INF/MANIFEST.MF", "META-INF/*.SF", "META-INF/*.RSA",
+            "META-INF/*.DSA", "META-INF/*.EC", "META-INF/SIG-*",
+        )
+        eachFile {
+            // Give the upstream notice a unique path so AGP keeps it in the AAR.
+            if (path == "about.html") {
+                path = pahoNoticePath
+            }
+        }
+    }
+}
+
 dependencies {
-    api("org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5")
+    api(files(patchedPahoJar.flatMap { it.archiveFile }))
     implementation("androidx.legacy:legacy-support-v4:1.0.0")
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
