@@ -1,5 +1,5 @@
 diff --git a/org/eclipse/paho/client/mqttv3/internal/ClientComms.java b/org/eclipse/paho/client/mqttv3/internal/ClientComms.java
-index bacc685..a0475be 100644
+index bacc685..5bfb9bc 100644
 --- a/org/eclipse/paho/client/mqttv3/internal/ClientComms.java
 +++ b/org/eclipse/paho/client/mqttv3/internal/ClientComms.java
 @@ -318,6 +318,9 @@ public class ClientComms {
@@ -44,30 +44,38 @@ index bacc685..a0475be 100644
  		// Stop any new tokens being saved by app and throwing an exception if they do
  		tokenStore.quiesce(new MqttException(MqttException.REASON_CODE_CLIENT_DISCONNECTING));
  
-@@ -722,8 +733,21 @@ public class ClientComms {
+@@ -722,12 +733,25 @@ public class ClientComms {
  				// packet.
  				NetworkModule networkModule = networkModules[networkModuleIndex];
  				networkModule.start();
 -				receiver = new CommsReceiver(clientComms, clientState, tokenStore, networkModule.getInputStream());
 -				receiver.start("MQTT Rec: "+getClient().getClientId(), executorService);
+-				sender = new CommsSender(clientComms, clientState, tokenStore, networkModule.getOutputStream());
+-				sender.start("MQTT Snd: "+getClient().getClientId(), executorService);
+-				callback.start("MQTT Call: "+getClient().getClientId(), executorService);
+-				internalSend(conPacket, conToken);
 +				CommsReceiver newReceiver = null;
 +				synchronized (conLock) {
 +					if (conState == CONNECTING) {
 +						newReceiver = new CommsReceiver(clientComms, clientState, tokenStore, networkModule.getInputStream());
 +						receiver = newReceiver;
++						sender = new CommsSender(clientComms, clientState, tokenStore, networkModule.getOutputStream());
++						sender.start("MQTT Snd: "+getClient().getClientId(), executorService);
++						callback.start("MQTT Call: "+getClient().getClientId(), executorService);
++						internalSend(conPacket, conToken);
 +					}
 +				}
 +				if (newReceiver == null) {
 +					networkModule.stop();
 +					return;
 +				}
++
++				// An immediate EOF can shut this attempt down and start the next one.
++				// Finish setting up this attempt before the receiver can report that EOF.
 +				newReceiver.start("MQTT Rec: "+getClient().getClientId(), executorService);
-+				if (!newReceiver.isRunning()) {
-+					return;
-+				}
- 				sender = new CommsSender(clientComms, clientState, tokenStore, networkModule.getOutputStream());
- 				sender.start("MQTT Snd: "+getClient().getClientId(), executorService);
- 				callback.start("MQTT Call: "+getClient().getClientId(), executorService);
+ 			} catch (MqttException ex) {
+ 				//@TRACE 212=connect failed: unexpected exception
+ 				log.fine(CLASS_NAME, methodName, "212", null, ex);
 diff --git a/org/eclipse/paho/client/mqttv3/internal/CommsReceiver.java b/org/eclipse/paho/client/mqttv3/internal/CommsReceiver.java
 index 1bc57cc..a04845b 100644
 --- a/org/eclipse/paho/client/mqttv3/internal/CommsReceiver.java
