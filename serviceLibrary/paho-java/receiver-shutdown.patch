@@ -1,0 +1,364 @@
+diff --git a/org/eclipse/paho/client/mqttv3/internal/ClientComms.java b/org/eclipse/paho/client/mqttv3/internal/ClientComms.java
+index bacc685..a0475be 100644
+--- a/org/eclipse/paho/client/mqttv3/internal/ClientComms.java
++++ b/org/eclipse/paho/client/mqttv3/internal/ClientComms.java
+@@ -318,6 +318,9 @@ public class ClientComms {
+ 		int rc = cack.getReturnCode();
+ 		synchronized (conLock) {
+ 			if (rc == 0) {
++				if (stoppingComms) {
++					throw new MqttException(MqttException.REASON_CODE_CLIENT_DISCONNECTING);
++				}
+ 				// We've successfully connected
+ 				// @TRACE 215=state=CONNECTED
+ 				log.fine(CLASS_NAME,methodName,"215");
+@@ -367,13 +370,16 @@ public class ClientComms {
+ 			token.internalTok.setException(reason);
+ 		}
+ 
++		// Signal the receiver before closing the transport. A read may still be in progress.
++		CommsReceiver stoppingReceiver = receiver;
++		if (stoppingReceiver != null) {
++			stoppingReceiver.stop();
++		}
++
+ 		// Stop the thread that is used to call the user back
+ 		// when actions complete
+ 		if (callback!= null) {callback.stop(); }
+ 
+-		// Stop the thread that handles inbound work from the network
+-		if (receiver != null) {receiver.stop();}
+-		
+ 		// Stop the network module, send and receive now not possible
+ 		try {
+ 			if (networkModules != null) {
+@@ -386,6 +392,11 @@ public class ClientComms {
+ 			// Ignore as we are shutting down
+ 		}
+ 
++		// Closing the transport unblocks the receiver, including reads from a WebSocket pipe.
++		if (stoppingReceiver != null) {
++			stoppingReceiver.awaitStopped();
++		}
++
+ 		// Stop any new tokens being saved by app and throwing an exception if they do
+ 		tokenStore.quiesce(new MqttException(MqttException.REASON_CODE_CLIENT_DISCONNECTING));
+ 
+@@ -722,8 +733,21 @@ public class ClientComms {
+ 				// packet.
+ 				NetworkModule networkModule = networkModules[networkModuleIndex];
+ 				networkModule.start();
+-				receiver = new CommsReceiver(clientComms, clientState, tokenStore, networkModule.getInputStream());
+-				receiver.start("MQTT Rec: "+getClient().getClientId(), executorService);
++				CommsReceiver newReceiver = null;
++				synchronized (conLock) {
++					if (conState == CONNECTING) {
++						newReceiver = new CommsReceiver(clientComms, clientState, tokenStore, networkModule.getInputStream());
++						receiver = newReceiver;
++					}
++				}
++				if (newReceiver == null) {
++					networkModule.stop();
++					return;
++				}
++				newReceiver.start("MQTT Rec: "+getClient().getClientId(), executorService);
++				if (!newReceiver.isRunning()) {
++					return;
++				}
+ 				sender = new CommsSender(clientComms, clientState, tokenStore, networkModule.getOutputStream());
+ 				sender.start("MQTT Snd: "+getClient().getClientId(), executorService);
+ 				callback.start("MQTT Call: "+getClient().getClientId(), executorService);
+diff --git a/org/eclipse/paho/client/mqttv3/internal/CommsReceiver.java b/org/eclipse/paho/client/mqttv3/internal/CommsReceiver.java
+index 1bc57cc..a04845b 100644
+--- a/org/eclipse/paho/client/mqttv3/internal/CommsReceiver.java
++++ b/org/eclipse/paho/client/mqttv3/internal/CommsReceiver.java
+@@ -18,7 +18,6 @@ package org.eclipse.paho.client.mqttv3.internal;
+ import java.io.IOException;
+ import java.io.InputStream;
+ import java.util.concurrent.ExecutorService;
+-import java.util.concurrent.Future;
+ 
+ import org.eclipse.paho.client.mqttv3.MqttException;
+ import org.eclipse.paho.client.mqttv3.MqttToken;
+@@ -41,10 +40,9 @@ public class CommsReceiver implements Runnable {
+ 	private enum State {STOPPED, RUNNING, STARTING, RECEIVING}
+ 
+ 	private State current_state = State.STOPPED;
+-	private State target_state = State.STOPPED;
++	private State target_state = State.STARTING;
+ 	private final Object lifecycle = new Object();
+ 	private String threadName;
+-	private Future<?> receiverFuture;
+ 	
+ 	private ClientState clientState = null;
+ 	private ClientComms clientComms = null;
+@@ -71,53 +69,78 @@ public class CommsReceiver implements Runnable {
+ 		//@TRACE 855=starting
+ 		log.fine(CLASS_NAME,methodName, "855");
+ 		synchronized (lifecycle) {
+-			if (current_state == State.STOPPED && target_state == State.STOPPED) {
++			if (current_state == State.STOPPED && target_state == State.STARTING) {
+ 				target_state = State.RUNNING;
+ 				if (executorService == null) {
+ 					new Thread(this).start();
+ 				} else {
+-					receiverFuture = executorService.submit(this);
++					executorService.submit(this);
+ 				}
+ 			}
+ 		}
+-		while (!isRunning()) {
+-			try { Thread.sleep(100); } catch (Exception e) { }
++		boolean interrupted = false;
++		synchronized (lifecycle) {
++			while (target_state == State.RUNNING && current_state == State.STOPPED) {
++				try {
++					lifecycle.wait();
++				} catch (InterruptedException e) {
++					interrupted = true;
++				}
++			}
++		}
++		if (interrupted) {
++			Thread.currentThread().interrupt();
+ 		}
+ 	}
+ 
+ 	/**
+-	 * Stops the Receiver's thread.  This call will block.
++	 * Requests shutdown. The transport must be closed before waiting for an in-progress read.
+ 	 */
+ 	public void stop() {
+-		final String methodName = "stop";
+ 		synchronized (lifecycle) {
+-			if (receiverFuture != null) {
+-				receiverFuture.cancel(true);
+-			}
+ 			//@TRACE 850=stopping
+-			log.fine(CLASS_NAME,methodName, "850");
+-			if (isRunning()) {
+-				target_state = State.STOPPED;
++			log.fine(CLASS_NAME, "stop", "850");
++			target_state = State.STOPPED;
++			lifecycle.notifyAll();
++		}
++	}
++
++	/**
++	 * Waits for any active receiver to stop accessing client state.
++	 */
++	void awaitStopped() {
++		boolean interrupted = false;
++		synchronized (lifecycle) {
++			while (recThread != null && recThread != Thread.currentThread()) {
++				try {
++					lifecycle.wait();
++				} catch (InterruptedException e) {
++					interrupted = true;
++				}
+ 			}
+ 		}
+-		while (isRunning()) {
+-			try { Thread.sleep(100); } catch (Exception e) { }
++		if (interrupted) {
++			Thread.currentThread().interrupt();
+ 		}
+ 		//@TRACE 851=stopped
+-		log.fine(CLASS_NAME,methodName,"851");
++		log.fine(CLASS_NAME, "stop", "851");
+ 	}
+ 
+ 	/**
+ 	 * Run loop to receive messages from the server.
+ 	 */
+ 	public void run() {
+-		recThread = Thread.currentThread();
+-		recThread.setName(threadName);
+ 		final String methodName = "run";
+ 		MqttToken token = null;
+ 
+ 		synchronized (lifecycle) {
++			if (target_state != State.RUNNING) {
++				return;
++			}
++			recThread = Thread.currentThread();
++			recThread.setName(threadName);
+ 			current_state = State.RUNNING;
++			lifecycle.notifyAll();
+ 		}
+ 		
+ 		try {
+@@ -136,6 +159,9 @@ public class CommsReceiver implements Runnable {
+ 					}
+ 					MqttWireMessage message = in.readMqttWireMessage();
+ 					synchronized (lifecycle) {
++						if (target_state == State.STOPPED) {
++							break;
++						}
+ 						current_state = State.RUNNING;
+ 					}
+ 
+@@ -186,16 +212,14 @@ public class CommsReceiver implements Runnable {
+ 				catch (IOException ioe) {
+ 					//@TRACE 853=Stopping due to IOException
+ 					log.fine(CLASS_NAME,methodName,"853");
+-					if (target_state != State.STOPPED) {
+-						synchronized (lifecycle) {
+-							target_state = State.STOPPED;
+-						}
+-						// An EOFException could be raised if the broker processes the
+-						// DISCONNECT and ends the socket before we complete. As such,
+-						// only shutdown the connection if we're not already shutting down.
+-						if (!clientComms.isDisconnecting()) {
+-							clientComms.shutdownConnection(token, new MqttException(MqttException.REASON_CODE_CONNECTION_LOST, ioe));
+-						}
++					boolean stopped;
++					synchronized (lifecycle) {
++						stopped = target_state == State.STOPPED;
++						target_state = State.STOPPED;
++					}
++					// The broker may close its socket before our DISCONNECT completes.
++					if (!stopped && !clientComms.isDisconnecting()) {
++						clientComms.shutdownConnection(token, new MqttException(MqttException.REASON_CODE_CONNECTION_LOST, ioe));
+ 					}
+ 				}
+ 				finally {
+@@ -210,10 +234,11 @@ public class CommsReceiver implements Runnable {
+ 		} finally {
+ 			synchronized (lifecycle) {
+ 				current_state = State.STOPPED;
++				recThread = null;
++				lifecycle.notifyAll();
+ 			}
+ 		} // end try
+ 
+-		recThread = null;
+ 		//@TRACE 854=<
+ 		log.fine(CLASS_NAME,methodName,"854");
+ 	}
+diff --git a/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketNetworkModule.java b/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketNetworkModule.java
+index 9d0bab4..8b4f4ad 100644
+--- a/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketNetworkModule.java
++++ b/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketNetworkModule.java
+@@ -89,16 +89,20 @@ public class WebSocketNetworkModule extends TCPNetworkModule {
+ 	 * Stops the module, by closing the TCP socket.
+ 	 */
+ 	public void stop() throws IOException {
+-		// Creating Close Frame
+-		WebSocketFrame frame = new WebSocketFrame((byte)0x08, true, "1000".getBytes());
+-		byte[] rawFrame = frame.encodeFrame();
+-		getSocketOutputStream().write(rawFrame);
+-		getSocketOutputStream().flush();
+-
+-		if(webSocketReceiver != null){
+-			webSocketReceiver.stop();
++		try {
++			WebSocketFrame frame = new WebSocketFrame((byte)0x08, true, "1000".getBytes());
++			getSocketOutputStream().write(frame.encodeFrame());
++			getSocketOutputStream().flush();
++		} finally {
++			// Close the socket before waiting on the frame reader, even if the close frame failed.
++			try {
++				super.stop();
++			} finally {
++				if (webSocketReceiver != null) {
++					webSocketReceiver.stop();
++				}
++			}
+ 		}
+-		super.stop();
+ 	}
+ 	
+ 	public String getServerURI() {
+diff --git a/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketReceiver.java b/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketReceiver.java
+index 2392f4d..b33b58d 100644
+--- a/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketReceiver.java
++++ b/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketReceiver.java
+@@ -29,8 +29,8 @@ public class WebSocketReceiver implements Runnable{
+ 	private static final String CLASS_NAME = WebSocketReceiver.class.getName();
+ 	private Logger log = LoggerFactory.getLogger(LoggerFactory.MQTT_CLIENT_MSG_CAT, CLASS_NAME);
+ 
+-	private boolean running = false;
+-	private boolean stopping = false;
++	private volatile boolean running = false;
++	private volatile boolean stopping = false;
+ 	private final Object lifecycle = new Object();
+ 	private InputStream input;
+ 	private Thread receiverThread = null;
+@@ -67,28 +67,30 @@ public class WebSocketReceiver implements Runnable{
+ 	public void stop() {
+ 		final String methodName = "stop";
+ 		stopping = true;
+-        boolean closed = false;
++		Thread thread;
+ 		synchronized (lifecycle) {
+ 			//@TRACE 850=stopping
+-			log.fine(CLASS_NAME,methodName, "850");
+-			if(running) {
++			log.fine(CLASS_NAME, methodName, "850");
++			if (running) {
+ 				running = false;
+ 				receiving = false;
+-                closed = true;
+ 				closeOutputStream();
+-
+ 			}
++			thread = receiverThread;
+ 		}
+-		if(closed && !Thread.currentThread().equals(receiverThread) && (receiverThread != null)) {
++		// The frame reader can also call stop() on a socket error.
++		if (thread != null && thread != Thread.currentThread()) {
+ 			try {
+-				// Wait for the thread to finish
+-		        //This must not happen in the synchronized block, otherwise we can deadlock ourselves!
+-				receiverThread.join();
+-			} catch (InterruptedException ex) {
+-				// Interrupted Exception
++				thread.join();
++			} catch (InterruptedException e) {
++				Thread.currentThread().interrupt();
++			}
++		}
++		synchronized (lifecycle) {
++			if (receiverThread == thread) {
++				receiverThread = null;
+ 			}
+ 		}
+-		receiverThread = null;
+ 		//@TRACE 851=stopped
+ 		log.fine(CLASS_NAME, methodName, "851");
+ 	}
+diff --git a/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketSecureNetworkModule.java b/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketSecureNetworkModule.java
+index 6dccff2..95ae926 100644
+--- a/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketSecureNetworkModule.java
++++ b/org/eclipse/paho/client/mqttv3/internal/websocket/WebSocketSecureNetworkModule.java
+@@ -85,16 +85,20 @@ public class WebSocketSecureNetworkModule extends SSLNetworkModule{
+ 	}
+ 
+ 	public void stop() throws IOException {
+-		// Creating Close Frame
+-		WebSocketFrame frame = new WebSocketFrame((byte)0x08, true, "1000".getBytes());
+-		byte[] rawFrame = frame.encodeFrame();
+-		getSocketOutputStream().write(rawFrame);
+-		getSocketOutputStream().flush();
+-
+-		if(webSocketReceiver != null){
+-			webSocketReceiver.stop();
++		try {
++			WebSocketFrame frame = new WebSocketFrame((byte)0x08, true, "1000".getBytes());
++			getSocketOutputStream().write(frame.encodeFrame());
++			getSocketOutputStream().flush();
++		} finally {
++			// Close the socket before waiting on the frame reader, even if the close frame failed.
++			try {
++				super.stop();
++			} finally {
++				if (webSocketReceiver != null) {
++					webSocketReceiver.stop();
++				}
++			}
+ 		}
+-		super.stop();
+ 	}
+ 
+ 	public String getServerURI() {
